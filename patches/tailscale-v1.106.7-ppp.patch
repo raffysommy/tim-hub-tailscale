@@ -1,0 +1,670 @@
+diff --git a/cmd/ppptest/main.go b/cmd/ppptest/main.go
+new file mode 100644
+index 0000000..b16cb79
+--- /dev/null
++++ b/cmd/ppptest/main.go
+@@ -0,0 +1,149 @@
++package main
++
++import (
++	"encoding/binary"
++	"fmt"
++	"log"
++	"net"
++	"os"
++	"sync/atomic"
++	"time"
++
++	"github.com/tailscale/wireguard-go/tun"
++	"github.com/vishvananda/netlink"
++	"tailscale.com/net/tstun"
++)
++
++// usage: ppptest ppp-l2tp|ppp-pty [load]. Always exits within 20s.
++func main() {
++	time.AfterFunc(20*time.Second, func() { fmt.Println("hard timeout"); os.Exit(3) })
++	dev, name, err := tstun.New(log.Printf, os.Args[1]+":ppptest0")
++	if err != nil {
++		log.Fatal("create: ", err)
++	}
++	defer dev.Close()
++	l, err := netlink.LinkByName(name)
++	if err != nil {
++		log.Fatal(err)
++	}
++	ip := func(s string) *net.IPNet { return &net.IPNet{IP: net.ParseIP(s).To4(), Mask: net.CIDRMask(32, 32)} }
++	if err := netlink.AddrAdd(l, &netlink.Addr{IPNet: ip("198.18.77.1"), Peer: ip("198.18.77.2")}); err != nil {
++		log.Fatal("addr: ", err)
++	}
++	if err := netlink.LinkSetUp(l); err != nil {
++		log.Fatal("up: ", err)
++	}
++	fmt.Println("interface up:", name)
++	var seen atomic.Int64
++	go func() { // reflector: swap addresses (checksums stay valid) and ports
++		bs := dev.BatchSize()
++		slab, pkts, out := make([]byte, 128<<10), make([]tun.ReadPacket, bs), make([][]byte, 0, bs)
++		for {
++			n, err := dev.Read(slab, pkts)
++			if err != nil {
++				return
++			}
++			out = out[:0]
++			for i := range n {
++				o := pkts[i].Offset
++				p := slab[o : o+pkts[i].Size]
++				if len(p) < 28 || p[0] != 0x45 {
++					continue
++				}
++				seen.Add(1)
++				a, b := binary.BigEndian.Uint32(p[12:]), binary.BigEndian.Uint32(p[16:])
++				binary.BigEndian.PutUint32(p[12:], b)
++				binary.BigEndian.PutUint32(p[16:], a)
++				if p[9] == 17 {
++					p[20], p[21], p[22], p[23] = p[22], p[23], p[20], p[21]
++				}
++				out = append(out, slab[o-16:o+pkts[i].Size])
++			}
++			if len(out) > 0 {
++				if _, err := dev.Write(out, 16); err != nil {
++					fmt.Println("write:", err)
++				}
++			}
++		}
++	}()
++	c, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("198.18.77.1")}, &net.UDPAddr{IP: net.ParseIP("198.18.77.2"), Port: 9999})
++	if err != nil {
++		log.Fatal(err)
++	}
++	msg, buf := make([]byte, 1200), make([]byte, 2048)
++	ok, bad := 0, 0
++	var worst, sum time.Duration
++	for i := range 20 {
++		for j := range msg {
++			msg[j] = byte(i*7 + j)
++		}
++		t := time.Now()
++		c.Write(msg)
++		c.SetReadDeadline(t.Add(300 * time.Millisecond))
++		n, err := c.Read(buf)
++		if err == nil && string(buf[:n]) == string(msg) {
++			d := time.Since(t)
++			ok++
++			sum += d
++			worst = max(worst, d)
++		} else {
++			bad++
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	fmt.Printf("echo ok=%d bad=%d device_seen=%d", ok, bad, seen.Load())
++	if ok > 0 {
++		fmt.Printf(" avg=%v worst=%v", sum/time.Duration(ok), worst)
++	}
++	fmt.Println()
++	if len(os.Args) > 2 && ok > 0 {
++		stat := func() (busy, idle float64) {
++			var l string
++			var v [8]float64
++			b, _ := os.ReadFile("/proc/stat")
++			fmt.Sscan(string(b), &l, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7])
++			return v[0] + v[1] + v[2] + v[5] + v[6], v[3] + v[4]
++		}
++		const window = 64
++		tok := make(chan struct{}, window)
++		for range window {
++			tok <- struct{}{}
++		}
++		var got, sent atomic.Int64
++		go func() {
++			b := make([]byte, 2048)
++			for {
++				c.SetReadDeadline(time.Now().Add(time.Second))
++				if _, err := c.Read(b); err == nil {
++					got.Add(1)
++					select {
++					case tok <- struct{}{}:
++					default:
++					}
++				}
++			}
++		}()
++		b0, i0 := stat()
++		start, stalls := time.Now(), 0
++		for time.Since(start) < 3*time.Second {
++			select {
++			case <-tok:
++			case <-time.After(50 * time.Millisecond):
++				stalls++
++				for range window / 2 {
++					select {
++					case tok <- struct{}{}:
++					default:
++					}
++				}
++				continue
++			}
++			c.Write(msg)
++			sent.Add(1)
++		}
++		el := time.Since(start).Seconds()
++		b1, i1 := stat()
++		time.Sleep(200 * time.Millisecond)
++		fmt.Printf("load: %.0f Mbit/s each way, sent=%d lost=%d stalls=%d cpu=%.0f%% of 2 cores\n", float64(got.Load())*1228*8/el/1e6, sent.Load(), sent.Load()-got.Load(), stalls, 100*(b1-b0)/(b1-b0+i1-i0))
++	}
++}
+diff --git a/go.mod b/go.mod
+index 574858a..5c90b3c 100644
+--- a/go.mod
++++ b/go.mod
+@@ -132,6 +132,7 @@ require (
+ 	github.com/toqueteos/webbrowser v1.2.1
+ 	github.com/u-root/u-root v0.16.0
+ 	github.com/ulikunitz/xz v0.5.16
++	github.com/vishvananda/netlink v1.3.1
+ 	github.com/vishvananda/netns v0.0.5
+ 	go.uber.org/zap v1.28.0
+ 	go4.org/mem v0.0.0-20240501181205-ae6ca9944745
+@@ -502,7 +503,6 @@ require (
+ 	github.com/ultraware/whitespace v0.2.0 // indirect
+ 	github.com/uudashr/gocognit v1.2.1 // indirect
+ 	github.com/uudashr/iface v1.5.1 // indirect
+-	github.com/vishvananda/netlink v1.3.1 // indirect
+ 	github.com/x448/float16 v0.8.4 // indirect
+ 	github.com/xanzy/ssh-agent v0.3.3 // indirect
+ 	github.com/xen0n/gosmopolitan v1.3.0 // indirect
+diff --git a/net/tstun/ppp_linux.go b/net/tstun/ppp_linux.go
+new file mode 100644
+index 0000000..b78e433
+--- /dev/null
++++ b/net/tstun/ppp_linux.go
+@@ -0,0 +1,476 @@
++//go:build linux
++
++package tstun
++
++import (
++	"encoding/binary"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"runtime"
++	"strings"
++	"sync"
++	"unsafe"
++
++	"github.com/tailscale/wireguard-go/tun"
++	"github.com/vishvananda/netlink"
++	"golang.org/x/net/ipv4"
++	"golang.org/x/sys/unix"
++	"tailscale.com/types/logger"
++)
++
++// PPP-backed tun.Device for kernels without CONFIG_TUN.
++//   ppp-l2tp:NAME  one PPP frame per loopback UDP datagram (PPPoL2TP)
++//   ppp-pty:NAME   async HDLC framing over a pseudo-terminal
++
++const (
++	pppBatch   = 64
++	l2tpHdrLen = 10 // L2TPv2 data header (6) + FF 03 + protocol (2)
++	nPPP       = 3  // N_PPP line discipline
++	maxPPPPkt  = 2048
++
++	pxProtoOL2TP = 1
++)
++
++func isPPPName(n string) bool {
++	return strings.HasPrefix(n, "ppp-l2tp:") || strings.HasPrefix(n, "ppp-pty:")
++}
++
++type pppBase struct {
++	name      string
++	mtu       int
++	unit      int // /dev/ppp fds
++	channel   int
++	events    chan tun.Event
++	closeOnce sync.Once
++}
++
++func (b *pppBase) File() *os.File           { return nil }
++func (b *pppBase) MTU() (int, error)        { return b.mtu, nil }
++func (b *pppBase) Name() (string, error)    { return b.name, nil }
++func (b *pppBase) Events() <-chan tun.Event { return b.events }
++
++// attach binds the PPP channel behind chanFD to a new pppN unit called name.
++func (b *pppBase) attach(chanFD int, name string, mtu int) (err error) {
++	idx, err := unix.IoctlGetInt(chanFD, unix.PPPIOCGCHAN)
++	if err != nil {
++		return fmt.Errorf("PPPIOCGCHAN: %w", err)
++	}
++	if b.channel, err = unix.Open("/dev/ppp", unix.O_RDWR|unix.O_CLOEXEC, 0); err != nil {
++		return fmt.Errorf("open /dev/ppp: %w", err)
++	}
++	if err = unix.IoctlSetPointerInt(b.channel, unix.PPPIOCATTCHAN, idx); err != nil {
++		return fmt.Errorf("PPPIOCATTCHAN: %w", err)
++	}
++	if b.unit, err = unix.Open("/dev/ppp", unix.O_RDWR|unix.O_CLOEXEC, 0); err != nil {
++		return err
++	}
++	unit := int32(-1)
++	if _, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(b.unit), unix.PPPIOCNEWUNIT, uintptr(unsafe.Pointer(&unit))); e != 0 {
++		return fmt.Errorf("PPPIOCNEWUNIT: %w", e)
++	}
++	if err = unix.IoctlSetPointerInt(b.channel, unix.PPPIOCCONNECT, int(unit)); err != nil {
++		return fmt.Errorf("PPPIOCCONNECT: %w", err)
++	}
++	l, err := netlink.LinkByName(fmt.Sprintf("ppp%d", unit))
++	if err != nil {
++		return err
++	}
++	if err = netlink.LinkSetName(l, name); err != nil {
++		return fmt.Errorf("rename: %w", err)
++	}
++	if err = netlink.LinkSetMTU(l, mtu); err != nil {
++		return fmt.Errorf("mtu: %w", err)
++	}
++	// PPP defaults to 3 packets, which drops nearly every burst; match TUN.
++	if err = netlink.LinkSetTxQLen(l, 500); err != nil {
++		return fmt.Errorf("txqueuelen: %w", err)
++	}
++	b.name, b.mtu = name, mtu
++	b.events = make(chan tun.Event, 4)
++	b.events <- tun.EventUp
++	return nil
++}
++
++func pppProto(pkt []byte) uint16 {
++	if len(pkt) > 0 && pkt[0]>>4 == 6 {
++		return 0x57
++	}
++	return 0x21
++}
++
++func createPPP(logf logger.Logf, spec string, mtu int) (tun.Device, error) {
++	kind, name, _ := strings.Cut(spec, ":")
++	logf("creating PPP-backed device %q via %s", name, kind)
++	if kind == "ppp-pty" {
++		return newPTYDev(name, mtu)
++	}
++	return newL2TPDev(name, mtu)
++}
++
++// --- PPPoL2TP over loopback UDP ---
++
++type l2tpDev struct {
++	pppBase
++	conn       *net.UDPConn
++	pc         *ipv4.PacketConn
++	fds        []int
++	rmsg, wmsg []ipv4.Message
++	wmu        sync.Mutex
++}
++
++func newL2TPDev(name string, mtu int) (_ tun.Device, err error) {
++	d := &l2tpDev{}
++	d.unit, d.channel = -1, -1
++	defer func() {
++		if err != nil {
++			d.Close()
++		}
++	}()
++	kfd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
++	if err != nil {
++		return nil, err
++	}
++	d.fds = append(d.fds, kfd)
++	lo := [4]byte{127, 0, 0, 1}
++	if err = unix.Bind(kfd, &unix.SockaddrInet4{Addr: lo}); err != nil {
++		return nil, err
++	}
++	sa, err := unix.Getsockname(kfd)
++	if err != nil {
++		return nil, err
++	}
++	kport := sa.(*unix.SockaddrInet4).Port
++	d.conn, err = net.DialUDP("udp4", &net.UDPAddr{IP: net.IP(lo[:])}, &net.UDPAddr{IP: net.IP(lo[:]), Port: kport})
++	if err != nil {
++		return nil, err
++	}
++	uport := d.conn.LocalAddr().(*net.UDPAddr).Port
++	if err = unix.Connect(kfd, &unix.SockaddrInet4{Addr: lo, Port: uport}); err != nil {
++		return nil, err
++	}
++	rc, err := d.conn.SyscallConn()
++	if err != nil {
++		return nil, err
++	}
++	rc.Control(func(fd uintptr) { // PPPoL2TP has no backpressure: absorb bursts here
++		if unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 4<<20) != nil {
++			unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20)
++		}
++	})
++	const tid, sid = 1, 1
++	connect := func(session uint16) (int, error) {
++		fd, err := unix.Socket(unix.AF_PPPOX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, pxProtoOL2TP)
++		if err != nil {
++			return -1, fmt.Errorf("pppox socket: %w", err)
++		}
++		d.fds = append(d.fds, fd)
++		ne := binary.NativeEndian
++		var b [38]byte // struct sockaddr_pppol2tp, packed
++		ne.PutUint16(b[0:], unix.AF_PPPOX)
++		ne.PutUint32(b[2:], pxProtoOL2TP)
++		ne.PutUint32(b[10:], uint32(kfd))
++		ne.PutUint16(b[14:], unix.AF_INET)
++		binary.BigEndian.PutUint16(b[16:], uint16(uport))
++		copy(b[18:], lo[:])
++		ne.PutUint16(b[30:], tid)
++		ne.PutUint16(b[32:], session)
++		ne.PutUint16(b[34:], tid)
++		ne.PutUint16(b[36:], session)
++		if _, _, e := unix.Syscall(unix.SYS_CONNECT, uintptr(fd), uintptr(unsafe.Pointer(&b[0])), uintptr(len(b))); e != 0 {
++			return -1, fmt.Errorf("pppol2tp connect(session %d): %w", session, e)
++		}
++		return fd, nil
++	}
++	if _, err = connect(0); err != nil {
++		return nil, err
++	}
++	sfd, err := connect(sid)
++	if err != nil {
++		return nil, err
++	}
++	if err = d.attach(sfd, name, mtu); err != nil {
++		return nil, err
++	}
++	d.pc = ipv4.NewPacketConn(d.conn)
++	d.rmsg = make([]ipv4.Message, pppBatch)
++	d.wmsg = make([]ipv4.Message, pppBatch)
++	for i := range d.rmsg {
++		d.rmsg[i].Buffers = make([][]byte, 1)
++		d.wmsg[i].Buffers = make([][]byte, 1)
++	}
++	return d, nil
++}
++
++func (d *l2tpDev) BatchSize() int { return pppBatch }
++
++// pppSlot is the slab stride per packet: payload plus the required spacing.
++const pppSlot = 1500 + tun.ReadPacketSpacing
++
++// slots returns how many packets a Read may place in slab. Packet i starts at
++// ReadPacketSpacing + i*pppSlot, which leaves room in front for our header.
++func slots(slab []byte, packets []tun.ReadPacket) int {
++	return min(len(packets), pppBatch, (len(slab)-tun.ReadPacketSpacing)/pppSlot)
++}
++
++func (d *l2tpDev) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
++	n := slots(slab, packets)
++	if n < 1 {
++		return 0, tun.ErrTooManySegments
++	}
++	for i := range n {
++		off := tun.ReadPacketSpacing + i*pppSlot
++		d.rmsg[i].Buffers[0] = slab[off-l2tpHdrLen : off+1500]
++	}
++	for {
++		got, err := d.pc.ReadBatch(d.rmsg[:n], 0)
++		if err != nil {
++			return 0, err
++		}
++		out := 0
++		for i := range got {
++			h, sz := d.rmsg[i].Buffers[0], d.rmsg[i].N
++			if sz <= l2tpHdrLen || h[0]&0x80 != 0 || d.rmsg[i].Flags&unix.MSG_TRUNC != 0 {
++				continue
++			}
++			if p := binary.BigEndian.Uint16(h[8:]); p == 0x21 || p == 0x57 {
++				packets[out] = tun.ReadPacket{Offset: tun.ReadPacketSpacing + i*pppSlot, Size: sz - l2tpHdrLen}
++				out++
++			}
++		}
++		if out > 0 {
++			return out, nil
++		}
++	}
++}
++
++func (d *l2tpDev) Write(bufs [][]byte, offset int) (int, error) {
++	if offset < l2tpHdrLen {
++		return 0, errors.New("ppp: write offset too small")
++	}
++	d.wmu.Lock()
++	defer d.wmu.Unlock()
++	done := 0
++	for done < len(bufs) {
++		n := min(len(bufs)-done, pppBatch)
++		for i := range n {
++			b := bufs[done+i][offset-l2tpHdrLen:]
++			copy(b, []byte{0, 2, 0, 1, 0, 1, 0xff, 3})
++			binary.BigEndian.PutUint16(b[8:], pppProto(b[l2tpHdrLen:]))
++			d.wmsg[i].Buffers[0] = b
++		}
++		for s := 0; s < n; {
++			w, err := d.pc.WriteBatch(d.wmsg[s:n], 0)
++			if err != nil {
++				return done + s, err
++			}
++			s += w
++		}
++		done += n
++	}
++	return done, nil
++}
++
++func (d *l2tpDev) Close() error {
++	d.closeOnce.Do(func() {
++		if d.conn != nil {
++			d.conn.Close()
++		}
++		d.closeFDs()
++		for i := len(d.fds) - 1; i >= 0; i-- {
++			unix.Close(d.fds[i])
++		}
++	})
++	return nil
++}
++
++func (b *pppBase) closeFDs() {
++	for _, fd := range []int{b.unit, b.channel} {
++		if fd >= 0 {
++			unix.Close(fd)
++		}
++	}
++	if b.events != nil {
++		close(b.events)
++	}
++}
++
++// --- async PPP over a pty ---
++
++var fcsTab = func() (t [256]uint16) {
++	for i := range t {
++		v := uint16(i)
++		for range 8 {
++			if v&1 != 0 {
++				v = v>>1 ^ 0x8408
++			} else {
++				v >>= 1
++			}
++		}
++		t[i] = v
++	}
++	return
++}()
++
++type ptyDev struct {
++	pppBase
++	master *os.File
++	slave  int
++	rbuf   []byte
++	rpend  []byte // unparsed part of rbuf
++	frame  []byte
++	esc    bool
++	fcs    uint16
++	wmu    sync.Mutex
++	wbuf   []byte
++}
++
++func newPTYDev(name string, mtu int) (_ tun.Device, err error) {
++	d := &ptyDev{slave: -1, rbuf: make([]byte, 64<<10), frame: make([]byte, 0, maxPPPPkt), fcs: 0xffff}
++	d.unit, d.channel = -1, -1
++	defer func() {
++		if err != nil {
++			d.Close()
++		}
++	}()
++	mfd, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
++	if err != nil {
++		return nil, err
++	}
++	d.master = os.NewFile(uintptr(mfd), "ptmx")
++	if err = unix.IoctlSetPointerInt(mfd, unix.TIOCSPTLCK, 0); err != nil {
++		return nil, err
++	}
++	n, err := unix.IoctlGetInt(mfd, unix.TIOCGPTN)
++	if err != nil {
++		return nil, err
++	}
++	if d.slave, err = unix.Open(fmt.Sprintf("/dev/pts/%d", n), unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0); err != nil {
++		return nil, err
++	}
++	t := &unix.Termios{Cflag: unix.CS8 | unix.CREAD | unix.CLOCAL | unix.B38400}
++	t.Cc[unix.VMIN] = 1
++	if err = unix.IoctlSetTermios(d.slave, unix.TCSETS, t); err != nil {
++		return nil, err
++	}
++	if err = unix.IoctlSetPointerInt(d.slave, unix.TIOCSETD, nPPP); err != nil {
++		return nil, fmt.Errorf("N_PPP: %w", err)
++	}
++	if err = d.attach(d.slave, name, mtu); err != nil {
++		return nil, err
++	}
++	for _, r := range []uint{unix.PPPIOCSASYNCMAP, unix.PPPIOCSRASYNCMAP} {
++		if err = unix.IoctlSetPointerInt(d.channel, r, 0); err != nil {
++			return nil, fmt.Errorf("asyncmap: %w", err)
++		}
++	}
++	return d, nil
++}
++
++func (d *ptyDev) BatchSize() int { return pppBatch }
++
++func (d *ptyDev) Read(slab []byte, packets []tun.ReadPacket) (int, error) {
++	got, limit := 0, slots(slab, packets)
++	if limit < 1 {
++		return 0, tun.ErrTooManySegments
++	}
++	for {
++		for i, c := range d.rpend {
++			if c == 0x7e {
++				f, ok := d.frame, d.fcs == 0xf0b8 && !d.esc
++				d.frame, d.fcs, d.esc = d.frame[:0], 0xffff, false
++				if !ok || len(f) < 5 {
++					continue
++				}
++				f = f[:len(f)-2]
++				if f[0] == 0xff && f[1] == 3 {
++					f = f[2:]
++				}
++				p := binary.BigEndian.Uint16(f)
++				if (p != 0x21 && p != 0x57) || len(f)-2 > 1500 {
++					continue
++				}
++				off := tun.ReadPacketSpacing + got*pppSlot
++				packets[got] = tun.ReadPacket{Offset: off, Size: copy(slab[off:], f[2:])}
++				got++
++				if got == limit {
++					d.rpend = d.rpend[i+1:]
++					return got, nil
++				}
++				continue
++			}
++			if c == 0x7d {
++				d.esc = true
++				continue
++			}
++			if d.esc {
++				c ^= 0x20
++				d.esc = false
++			}
++			if len(d.frame) < maxPPPPkt {
++				d.frame = append(d.frame, c)
++				d.fcs = d.fcs>>8 ^ fcsTab[byte(d.fcs)^c]
++			}
++		}
++		d.rpend = nil
++		if got > 0 {
++			return got, nil
++		}
++		n, err := d.master.Read(d.rbuf)
++		if err != nil {
++			return 0, err
++		}
++		d.rpend = d.rbuf[:n]
++	}
++}
++
++func (d *ptyDev) Write(bufs [][]byte, offset int) (int, error) {
++	d.wmu.Lock()
++	defer d.wmu.Unlock()
++	w := d.wbuf[:0]
++	for _, b := range bufs {
++		pkt := b[offset:]
++		fcs := uint16(0xffff)
++		put := func(c byte) {
++			if c == 0x7e || c == 0x7d {
++				w = append(w, 0x7d, c^0x20)
++			} else {
++				w = append(w, c)
++			}
++		}
++		w = append(w, 0x7e)
++		p := pppProto(pkt)
++		for _, c := range [4]byte{0xff, 3, byte(p >> 8), byte(p)} {
++			fcs = fcs>>8 ^ fcsTab[byte(fcs)^c]
++			put(c)
++		}
++		for _, c := range pkt {
++			fcs = fcs>>8 ^ fcsTab[byte(fcs)^c]
++			put(c)
++		}
++		fcs = ^fcs
++		put(byte(fcs))
++		put(byte(fcs >> 8))
++		w = append(w, 0x7e)
++	}
++	d.wbuf = w
++	if _, err := d.master.Write(w); err != nil {
++		return 0, err
++	}
++	runtime.KeepAlive(d)
++	return len(bufs), nil
++}
++
++func (d *ptyDev) Close() error {
++	d.closeOnce.Do(func() {
++		if d.master != nil {
++			d.master.Close()
++		}
++		d.closeFDs()
++		if d.slave >= 0 {
++			unix.Close(d.slave)
++		}
++	})
++	return nil
++}
+diff --git a/net/tstun/tun.go b/net/tstun/tun.go
+index 3e2fbba..ecdf225 100644
+--- a/net/tstun/tun.go
++++ b/net/tstun/tun.go
+@@ -55,6 +55,8 @@ func New(logf logger.Logf, tunName string) (tun.Device, string, error) {
+ 			return nil, "", errors.New("bogus tap argument")
+ 		}
+ 		dev, err = CreateTAP.Get()(logf, tapName, bridgeName)
++	} else if isPPPName(tunName) {
++		dev, err = createPPP(logf, tunName, int(DefaultTUNMTU()))
+ 	} else {
+ 		if runtime.GOOS == "plan9" {
+ 			cleanUpPlan9Interfaces()

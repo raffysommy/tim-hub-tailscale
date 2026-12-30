@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+# Tailscale over PPPoL2TP (this kernel has no TUN). Files: /overlay/tailscale
+START=99
+STOP=05
+USE_PROCD=1
+B=/overlay/tailscale
+G=$B/boot-attempts
+
+boot() {
+  BOOTING=1
+  start "$@"
+}
+
+start_service() {
+  [ -x $B/tailscaled ] || return 0
+  local n=0 delay=0
+  if [ -n "$BOOTING" ]; then
+    n=$(cat $G 2>/dev/null); n=${n:-0}; delay=60
+    # two boots in a row that never reached 10 stable minutes: stay off
+    if [ "$n" -ge 2 ]; then
+      logger -t tailscale-ppp "disabled after $n unclean boots; run '/etc/init.d/tailscale-ppp start' to re-enable"
+      return 0
+    fi
+  fi
+  echo $((n+1)) > $G; sync
+  procd_open_instance
+  procd_set_param command /bin/sh $B/run.sh $delay
+  procd_set_param respawn 3600 30 5
+  procd_close_instance
+}
+
+stop_service() {
+  mkdir -p /tmp/tailscale-ppp; touch /tmp/tailscale-ppp/stop
+  [ -x $B/cleanup.sh ] && sh $B/cleanup.sh
+  [ -d $B ] && echo 0 > $G
+}

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /overlay/tailscale/tailscale --socket=/tmp/tailscale-ppp/s "$@"
